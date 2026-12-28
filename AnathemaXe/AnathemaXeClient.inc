@@ -9,6 +9,14 @@
 // Ours, not in the header: AGPU_PARAM_DRIVER says 3; bits 29 and 30 of a new buffer's domain ask for a write-back or a
 // write-combined CPU mapping; GETPARAM 0x10000000 | offset reads one of a short list of GPU registers (fuses, clock, timestamp).
 
+// 1.4 of the interface as tools/m27/metal/runtime/agpu.h has it (the shared header here is still 1.3): SURFACE_TWIN also takes
+// BUSY / IDLE, with a command buffer's submission number in va
+#ifndef AGPU_TWIN_BUSY
+#define AGPU_TWIN_BUSY 3u
+#define AGPU_TWIN_IDLE 4u
+#endif
+static const uint32_t kXeAbi = (1u << 16) | 4;
+
 class AnathemaXeUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AnathemaXeUserClient)
 public:
@@ -39,6 +47,7 @@ public:
     uint32_t nClosing;                              // closed buffers whose pages are still held
     IOReturn call(uint32_t selector, IOExternalMethodArguments *a);
     IOReturn getParam(uint64_t param, uint64_t *out);
+    IOReturn surfaceTwin(IOExternalMethodArguments *a);
     IOReturn deviceInfo(IOExternalMethodArguments *a);
     IOReturn vmInit(IOExternalMethodArguments *a);
     IOReturn boNew(IOExternalMethodArguments *a);
@@ -175,7 +184,37 @@ IOReturn AnathemaXeUserClient::clientMemoryForType(UInt32 type, IOOptionBits *op
 
 IOReturn AnathemaXeUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *, void *) {
     if (!a || !dev) return kIOReturnNotReady;
+    if (selector == AGPU_SURFACE_TWIN) return surfaceTwin(a);      // without the driver's lock: nothing of the GPU's is touched
     return call(selector, a);
+}
+
+// Only the display server (_windowserver, or root), only BUSY / IDLE. A twin is never offered: 0 for every other op.
+IOReturn AnathemaXeUserClient::surfaceTwin(IOExternalMethodArguments *a) {
+    const struct agpu_surface_twin *t = (const struct agpu_surface_twin *)a->structureInput;
+    if (!t || a->structureInputSize != sizeof *t || !a->scalarOutput || a->scalarOutputCount < 1) return kIOReturnBadArgument;
+    if (!t->surface_id || t->op > AGPU_TWIN_IDLE || t->pad) return kIOReturnBadArgument;
+    const uid_t uid = kauth_cred_getuid(kauth_cred_get());
+    if (uid != 0 && uid != 88) return kIOReturnNotPrivileged;
+    a->scalarOutput[0] = 0;
+    if (t->op != AGPU_TWIN_BUSY && t->op != AGPU_TWIN_IDLE) return kIOReturnSuccess;
+    if (!t->va) return kIOReturnBadArgument;
+    if (t->op == AGPU_TWIN_BUSY && !gXeBusy) return kIOReturnNoResources;         // the layer waits for its GPU instead
+    static IOService *volatile gFB;                                               // the framebuffer stays for good
+    IOService *fb = gFB;
+    if (!fb) {
+        OSDictionary *m = IOService::serviceMatching("AnathemaFB");
+        fb = m ? IOService::copyMatchingService(m) : nullptr;
+        if (m) m->release();
+        if (!fb) return kIOReturnNoResources;
+        if (!OSCompareAndSwapPtr(nullptr, fb, (void *volatile *)&gFB)) { fb->release(); fb = gFB; }
+    }
+    const OSSymbol *name = OSSymbol::withCStringNoCopy("AnathemaFBSurfaceMark");
+    if (!name) return kIOReturnNoResources;
+    uint64_t seq = t->va;
+    const IOReturn r = fb->callPlatformFunction(name, false, (void *)(uintptr_t)t->surface_id, &seq,
+                                                (void *)(uintptr_t)(t->op == AGPU_TWIN_BUSY), nullptr);
+    name->release();
+    return r == kIOReturnSuccess ? r : kIOReturnNoResources;
 }
 
 IOReturn AnathemaXeUserClient::getParam(uint64_t p, uint64_t *out) {
@@ -192,7 +231,7 @@ IOReturn AnathemaXeUserClient::getParam(uint64_t p, uint64_t *out) {
     case AGPU_PARAM_VRAM_BAR_SIZE: *out = 0; break;
     case AGPU_PARAM_VRAM_USED: *out = 0; break;
     case AGPU_PARAM_HAS_VMA_TILEMODE: *out = 0; break;
-    case AGPU_PARAM_ABI_VERSION: *out = (1u << 16) | 2; break;            // what is implemented, not what the header has
+    case AGPU_PARAM_ABI_VERSION: *out = kXeAbi; break;            // what is implemented, not what the header has
     case AGPU_PARAM_FEATURES: *out = AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_EXEC | AGPU_FEATURE_COPY_QUEUE; break;
     case AGPU_PARAM_DRIVER: *out = 3; break;                     // proposed AGPU_DRIVER_ANATHEMAXE
     case AGPU_PARAM_VA_KERNEL_START: *out = 0x7fffc0000000ull; break;
@@ -365,9 +404,11 @@ bool AnathemaXeUserClient::waitSyncs(const struct agpu_sync *w, uint32_t n, uint
         if (torn) return false;
         if (all) { if (us) dev->spCallerWait += mach_absolute_time() - t0; return true; }
         if (us >= timeoutUs) return false;
-        IOLockUnlock(dev->lock);
-        if (us < 400) IODelay(20); else { IOSleep(1); us += 980; }
-        IOLockLock(dev->lock);
+        if (us < 400) {
+            IOLockUnlock(dev->lock);
+            IODelay(20);
+            IOLockLock(dev->lock);
+        } else us += xeNap(dev->lock) - 20;
         dev->sampleClock();
     }
 }
@@ -400,6 +441,15 @@ IOReturn AnathemaXeUserClient::execCall(IOExternalMethodArguments *a) {
         va[i] = pushes[i].va;
     }
     if (!waitSyncs(waits, e.wait_count, 5000000)) { dev->refuse("wait timed out", e.wait_count, waits[0].handle); return kIOReturnTimeout; }
+    // another program's job is on the engine: let it finish, with the lock open so that everybody else can go on
+    for (uint32_t us = 0; us < 100000 && !torn && chans[e.channel] && dev->engineBusy(chans[e.channel]);) {
+        if (us < 400) {
+            IOLockUnlock(dev->lock);
+            IODelay(20);
+            IOLockLock(dev->lock);
+            us += 20;
+        } else us += xeNap(dev->lock);
+    }
     // the lock was open while waiting: the channel or a sync may be gone
     if (torn || !chans[e.channel]) return kIOReturnNotReady;
     for (uint32_t i = 0; i < e.sig_count; i++) if (!syncValid(sigs[i].handle)) return kIOReturnNotFound;
@@ -476,9 +526,11 @@ IOReturn AnathemaXeUserClient::syncCall(uint32_t selector, IOExternalMethodArgum
         if (done && us) dev->spCallerWait += mach_absolute_time() - t0;
         if (done) { a->scalarOutput[0] = (w.flags & AGPU_SYNC_WAIT_ALL) ? 0 : which; return kIOReturnSuccess; }
         if (timeoutUs != UINT64_MAX && us >= timeoutUs) return kIOReturnTimeout;
-        IOLockUnlock(dev->lock);
-        if (us < 400) IODelay(20); else { IOSleep(1); us += 980; }
-        IOLockLock(dev->lock);
+        if (us < 400) {
+            IOLockUnlock(dev->lock);
+            IODelay(20);
+            IOLockLock(dev->lock);
+        } else us += xeNap(dev->lock) - 20;
         dev->sampleClock();
     }
 }
@@ -590,7 +642,7 @@ void AnathemaXe::userClientSelfTest() {
 
     XPREP(); a.scalarInput = in; a.scalarInputCount = 1; a.scalarOutput = out; a.scalarOutputCount = 1; in[0] = AGPU_PARAM_ABI_VERSION;
     XCALL(AGPU_GETPARAM);
-    if (out[0] != AGPU_ABI_VERSION) { rc = 1; goto fail; }
+    if (out[0] != kXeAbi) { rc = 1; goto fail; }
     XPREP(); a.scalarInput = in; a.scalarInputCount = 1; a.scalarOutput = out; a.scalarOutputCount = 1; in[0] = AGPU_PARAM_FEATURES;
     XCALL(AGPU_GETPARAM);
     features = out[0];

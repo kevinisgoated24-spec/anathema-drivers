@@ -5,6 +5,10 @@
 macOS 27.3 desktop drawn by the GPU, through AnathemaMetal and Mesa's ANV. The version here is that code moved to the
 current AnathemaAccel and AnathemaFB, with stricter checks in the user client. It builds; **it has not been booted yet**.
 
+Two later fixes come from the laptop's own build, where they ran: programs take turns on an engine (before, a second
+program's job could push the first one's off the engine, and that never ended), and the window server need not wait for the
+GPU for each frame (dragging a window there went from 23-30 to 56-59 frames a second at 60 Hz).
+
 AnathemaXe is the kernel half: address spaces, buffers, the render and the copy engine, sync objects, behind the
 AnathemaGPU interface (`NVClean/src/uapi/AnathemaGPU.h`). The other parts:
 
@@ -21,6 +25,8 @@ installed. Off again: remove `anametal`.
 | boot argument | |
 |---|---|
 | `anxerender=0` | no render engine for programs, copies only |
+| `anxebusy=0` | the window server's Metal waits for the GPU before it hands a frame over (live: `sysctl debug.anathema_xebusy`) |
+| `anxenap=1000` | waiting callers look at the GPU every 1 ms instead of every 0.2 ms (live: `sysctl debug.anathema_xenap`) |
 | `anmocs=0` | leaves the GPU's cache settings as the firmware had them |
 | `anxefreq=0` | does not ask for the top clock |
 | `anflip=0` | copies each frame to the screen instead of flipping to it (AnathemaFB) |
@@ -32,7 +38,7 @@ What it measures while running is in `ioreg -l | grep AnathemaXe` (clock, job ti
 
 - one machine tested. Other Xe-LP chips are left out on purpose until somebody runs them
 - no interrupts: finished jobs are found by polling, and there is a wait of up to 0.4 ms between two jobs
-- one job in flight per channel; no compute or video engine; no sleep and wake
+- one job in flight per channel and per engine; no compute or video engine; no sleep and wake
 - the GPU is asked for its top clock all the time, which costs battery
 - a wait without a time limit on a sync that nobody signals cannot be interrupted
 - no video decoding, no external displays

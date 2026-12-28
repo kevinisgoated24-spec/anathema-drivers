@@ -21,6 +21,8 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
+#include <sys/kauth.h>
 #include "../NVClean/src/uapi/AnathemaGPU.h"     // MIT
 
 // ---- registers and constants ---------------------------------------------------------------------------------------------
@@ -235,6 +237,39 @@ typedef uint8_t u8;
 #define REG(x) ((x) >> 2)
 #define REG16(x) (((x) >> 9) | BIT(7)), (((x) >> 2) & 0x7f)
 #include "xe_lrc_tables.inc"
+
+// Two switches, both on after a start (sysctl, root; boot-args anxebusy=0 and anxenap=1000: as before):
+// debug.anathema_xebusy: WindowServer's Metal may report "scheduled" at submission; the display driver holds the frame until
+//   the GPU is through with it (AnathemaFB, "AnathemaFBSurfaceMark").
+// debug.anathema_xenap: how long a waiting caller sleeps between two looks at the GPU, in us (1000: IOSleep(1), as before).
+static int gXeBusy = 1, gXeNap = 200;
+SYSCTL_INT(_debug, OID_AUTO, anathema_xebusy, CTLFLAG_RW | CTLFLAG_LOCKED, &gXeBusy, 0, "scheduled at submission");
+SYSCTL_INT(_debug, OID_AUTO, anathema_xenap, CTLFLAG_RW | CTLFLAG_LOCKED, &gXeNap, 0, "us between looks at the gpu");
+static void xeSysctls() {
+    static volatile UInt32 once;
+    if (!OSCompareAndSwap(0, 1, &once)) return;
+    PE_parse_boot_argn("anxebusy", &gXeBusy, sizeof gXeBusy);
+    PE_parse_boot_argn("anxenap", &gXeNap, sizeof gXeNap);
+    sysctl_register_oid(&sysctl__debug_anathema_xebusy);
+    sysctl_register_oid(&sysctl__debug_anathema_xenap);
+}
+// called and returns with the lock held; gives it up meanwhile. Returns the us it asked for.
+static uint32_t xeNap(IOLock *lock) {
+    const int us = gXeNap;
+    if (us < 50 || us >= 1000) {
+        IOLockUnlock(lock);
+        IOSleep(1);
+        IOLockLock(lock);
+        return 1000;
+    }
+    uint64_t end;
+    int event;
+    clock_interval_to_deadline((uint32_t)us, kMicrosecondScale, &end);
+    AbsoluteTime d;
+    *(uint64_t *)&d = end;
+    IOLockSleepDeadline(lock, &event, d, THREAD_UNINT);
+    return (uint32_t)us;
+}
 #undef BIT
 #undef NOP
 #undef LRI
@@ -368,6 +403,10 @@ public:
     XeSync syncs[xe::kMaxSync];
     XePending pend[xe::kMaxPending];
     XeChan *lastChan;
+    XeChan *onEngine[2] = {};                       // the channel each engine was given last
+    uint64_t spShared = 0;                          // times a job had to wait for another channel's job
+    XeChan *engineBusy(XeChan *ch);
+    void hung(XeChan *ch);
     uint64_t lastSubmitNs;                          // when the previous job was handed to the hardware
 };
 
@@ -587,6 +626,7 @@ void AnathemaXe::chanFree(XeChan *ch) {
         p.used = false;
     }
     if (lastChan == ch) lastChan = nullptr;
+    for (int i = 0; i < 2; i++) { if (onEngine[i] == ch) onEngine[i] = nullptr; if (spLast[i] == ch) spLast[i] = nullptr; }
     for (uint32_t i = 0; i < ch->pages; i++) ggUnmap(ch->ggPages + i);
     W(m, xe::kGfxFlush, 1);
     ggFree(ch->ggPages + 1, ch->pages);
@@ -739,6 +779,34 @@ void AnathemaXe::syncReset(uint32_t h) {
 }
 
 // ---- submission --------------------------------------------------------------------------------------------------------------------
+// Another channel's job that is still running on this channel's engine. Loading a context takes the running one off the engine,
+// and nothing puts it back: its job never ends. So a job is only loaded when the engine has nothing left to do.
+XeChan *AnathemaXe::engineBusy(XeChan *ch) {
+    XeChan *o = onEngine[ch->engine];
+    return o && o != ch && !o->dead && !chanIdle(o) ? o : nullptr;
+}
+
+// A job that did not end in time: write down what the engine is stuck on, end the job for its waiters, reset the engine.
+void AnathemaXe::hung(XeChan *ch) {
+    const uint32_t base = kEngines[ch->engine].base;
+    fwGet();
+    IOLog("AnathemaXe: HANG on engine 0x%x, waiting for seqno %u: HEAD %08x TAIL %08x ACTHD %08x IPEHR %08x EIR %08x\n", base, ch->seqno,
+          R(m, base + 0x34), R(m, base + 0x30), R(m, base + 0x74), R(m, base + 0x68), R(m, base + 0xb0));
+    refuse("hang: engine/seqno", base, ch->seqno);
+    refuse("hang: HEAD/TAIL", R(m, base + 0x34), R(m, base + 0x30));
+    refuse("hang: ACTHD/IPEHR", R(m, base + 0x74), R(m, base + 0x68));
+    refuse("hang: EIR/done", R(m, base + 0xb0), *(volatile uint32_t *)(ch->mem->va + 0x1000));
+    refuse("hang: INSTDONE/EXECLIST_STATUS", R(m, base + 0x6c), R(m, base + 0x234));
+    refuse("hang: FAULT_REG/CTX", R(m, 0xcec4), ch->ctxId);
+    refuse("hang: FAULT_DATA", R(m, 0xceb8), R(m, 0xcebc));
+    fwPut();
+    // count the hung job as over, so that its signals arrive, then bring the engine back
+    *(volatile uint32_t *)(ch->mem->va + 0x1000) = ch->seqno;
+    ch->dead = true;
+    retire();
+    engineReset(ch->engine);
+}
+
 uint32_t AnathemaXe::exec(XeChan *ch, const uint64_t *va, uint32_t n, const uint32_t *sigSync, const uint64_t *sigVal, uint32_t nSig) {
     if (!ch || !n || n > 16 || nSig > xe::kMaxExecSignals || !engs[ch->engine].ready) { refuse("bad job or engine not ready", n, nSig); return 0; }
     __asm__ volatile("sfence" ::: "memory");          // write-combined buffers: push the user's writes out before the GPU can read them
@@ -749,25 +817,18 @@ uint32_t AnathemaXe::exec(XeChan *ch, const uint64_t *va, uint32_t n, const uint
     const uint64_t spW0 = mach_absolute_time();
     for (int us = 0; !chanIdle(ch); us += 50) {
         if (us > 2000000) {                          // the previous job never finished: say what the engine is stuck on
-            fwGet();
-            IOLog("AnathemaXe: HANG on engine 0x%x, waiting for seqno %u: HEAD %08x TAIL %08x ACTHD %08x IPEHR %08x EIR %08x\n", base, ch->seqno,
-                  R(m, base + 0x34), R(m, base + 0x30), R(m, base + 0x74), R(m, base + 0x68), R(m, base + 0xb0));
-            refuse("hang: engine/seqno", base, ch->seqno);
-            refuse("hang: HEAD/TAIL", R(m, base + 0x34), R(m, base + 0x30));
-            refuse("hang: ACTHD/IPEHR", R(m, base + 0x74), R(m, base + 0x68));
-            refuse("hang: EIR/done", R(m, base + 0xb0), *(volatile uint32_t *)(ch->mem->va + 0x1000));
-            refuse("hang: INSTDONE/EXECLIST_STATUS", R(m, base + 0x6c), R(m, base + 0x234));
-            refuse("hang: FAULT_REG/CTX", R(m, 0xcec4), ch->ctxId);
-            refuse("hang: FAULT_DATA", R(m, 0xceb8), R(m, 0xcebc));
-            fwPut();
-            // count the hung job as over, so that its signals arrive, then bring the engine back
-            *(volatile uint32_t *)(ch->mem->va + 0x1000) = ch->seqno;
-            ch->dead = true;
-            retire();
-            engineReset(ch->engine);
+            hung(ch);
             return 0;
         }
         IODelay(50);
+    }
+    if (engineBusy(ch)) {                            // one job per engine, whichever channel it belongs to
+        spShared++;
+        for (int us = 0; XeChan *o = engineBusy(ch); us += 50) {
+            if (us > 2000000) { hung(o); break; }    // the other program loses its channel, this one goes on
+            IODelay(50);
+        }
+        IODelay(400);                                // and its context has to be saved
     }
     spBusyWait += mach_absolute_time() - spW0;
     if (ed.render && ch->seqno) {
@@ -788,8 +849,8 @@ uint32_t AnathemaXe::exec(XeChan *ch, const uint64_t *va, uint32_t n, const uint
             absolutetime_to_nanoseconds(spCallerWait, &c); absolutetime_to_nanoseconds(spAt - spAt0, &d);
             absolutetime_to_nanoseconds(now, &up);
             char line[240];
-            snprintf(line, sizeof line, "speed up_ms=%llu jobs=%llu gpu_ticks=%llu tick_span=%llu span_us=%llu busywait_us=%llu gap_us=%llu callerwait_us=%llu copy=%llu overlap=%llu",
-                     up / 1000000, spJobs, spTicks, spTs - spTs0, d / 1000, a / 1000, b / 1000, c / 1000, spCopyJobs, spOverlap);
+            snprintf(line, sizeof line, "speed up_ms=%llu jobs=%llu gpu_ticks=%llu tick_span=%llu span_us=%llu busywait_us=%llu gap_us=%llu callerwait_us=%llu copy=%llu overlap=%llu shared=%llu",
+                     up / 1000000, spJobs, spTicks, spTs - spTs0, d / 1000, a / 1000, b / 1000, c / 1000, spCopyJobs, spOverlap, spShared);
             setProperty("AnathemaXeSpeed", line);
             spShown = now;
         }
@@ -898,6 +959,7 @@ uint32_t AnathemaXe::exec(XeChan *ch, const uint64_t *va, uint32_t n, const uint
     ch->tail = newTail;
     ch->seqno = seq;
     lastChan = ch;
+    onEngine[ch->engine] = ch;
     {
         uint64_t nowAbs = 0;
         clock_get_uptime(&nowAbs);
@@ -938,6 +1000,7 @@ bool AnathemaXe::start(IOService *provider) {
         PE_parse_boot_argn("anxefreq", &fr, sizeof fr);
         if (fr) freqBoost();
     }
+    xeSysctls();
     registerService();
     return true;
 }

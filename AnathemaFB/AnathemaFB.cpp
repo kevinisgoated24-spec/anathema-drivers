@@ -208,6 +208,7 @@ public:
 
 OSDefineMetaClassAndStructors(AnathemaFB, IOFramebuffer)
 
+static IOLock *gMarksLock;              // for gMarks, below
 static const uint32_t kRefreshMS = 33;   // virtio-gpu refresh, about 30 Hz
 
 IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
@@ -303,6 +304,7 @@ bool AnathemaFB::start(IOService *provider)
 		setProperty("IOFBDependentID", hw.pci->getRegistryEntryID(), 64);
 		setProperty("IOFBDependentIndex", hw.head, 32);
 	}
+	if (!gMarksLock) gMarksLock = IOLockAlloc();
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
 		return false;
@@ -816,6 +818,27 @@ const AnaScanoutOps AnathemaFB::scanoutOps = {
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
 };
 
+// Marks on a native GPU (AnathemaXe hands them over, "AnathemaFBSurfaceMark"); virtio-gpu keeps its own. A mark is taken only
+// while a display pipe asks for them, and is gone after 1 s.
+static AnaBusyMarks gMarks;
+static bool gMarksAsked;
+static uint64_t marksStale()
+{
+	uint64_t t;
+	nanoseconds_to_absolutetime(1000000000ull, &t);
+	return t;
+}
+static IOReturn surfaceMark(uint32_t sid, uint64_t seq, bool start)
+{
+	if (!sid || !seq || !gMarksLock) return kIOReturnBadArgument;
+	IOReturn rc = kIOReturnSuccess;
+	IOLockLock(gMarksLock);
+	if (!start) gMarks.remove(sid, seq);
+	else if (!gMarksAsked || !gMarks.add(sid, seq, mach_absolute_time(), marksStale())) rc = kIOReturnNoResources;
+	IOLockUnlock(gMarksLock);
+	return rc;
+}
+
 // "AnathemaFBFlush" / flush: the display pipe (AnathemaGA) has copied a frame into the aperture. Only virtio-gpu needs to
 // be told: the host sees guest memory only when it is transferred. Everything else is scanned out as it is.
 IOReturn AnathemaFB::opFlush(IOService *s)
@@ -867,7 +890,14 @@ bool AnathemaFB::opDone(IOService *s, uint64_t seq)
 void AnathemaFB::opRelease(IOService *s)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
-	if (fb && fb->shadow) intelFlipRelease(&fb->hw);
+	if (fb && fb->shadow) {
+		if (gMarksLock) {
+			IOLockLock(gMarksLock);
+			gMarksAsked = false;
+			IOLockUnlock(gMarksLock);
+		}
+		intelFlipRelease(&fb->hw);
+	}
 	if (fb && fb->hw.kind == kFBVirtio) virtioPipeRelease(&fb->hw);
 }
 
@@ -934,9 +964,18 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 	// frame back; kIOReturnSuccess otherwise. *p2 0 in: takes the newest submission outstanding; else waits for <= it.
 	// (a platform function, not a contract op: the contract's other providers have no busy marks)
 	if (name->isEqualTo("AnathemaFBSurfaceBusy")) {
+		if (p1 && p2 && shadow && gMarksLock) {      // Intel: AnathemaXe hands the marks over
+			IOLockLock(gMarksLock);
+			gMarksAsked = true;
+			const bool b = gMarks.busy(*(uint32_t *)p1, (uint64_t *)p2, mach_absolute_time(), marksStale());
+			IOLockUnlock(gMarksLock);
+			return b ? kIOReturnBusy : kIOReturnSuccess;
+		}
 		if (hw.kind != kFBVirtio || !p1 || !p2) return kIOReturnSuccess;
 		return virtioSurfaceBusy(&hw, *(uint32_t *)p1, (uint64_t *)p2) ? kIOReturnBusy : kIOReturnSuccess;
 	}
+	if (name->isEqualTo("AnathemaFBSurfaceMark"))
+		return p2 && shadow ? surfaceMark((uint32_t)(uintptr_t)p1, *(uint64_t *)p2, p3 != nullptr) : kIOReturnUnsupported;
 	if (name->isEqualTo("AnathemaFBFlush")) return opFlush(this);
 	if (name->isEqualTo("AnathemaFBPipeShow")) return opShow(this, (AnaScanoutFrame *)p1);
 	if (name->isEqualTo("AnathemaFBPipeCopy")) {
