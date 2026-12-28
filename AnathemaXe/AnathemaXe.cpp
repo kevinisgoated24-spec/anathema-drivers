@@ -354,7 +354,7 @@ public:
     void boFree(XeMem *bo);
     XeMem *boUser(task_t task, uint64_t addr, uint32_t pages);
     bool vmBind(XeVM *vm, uint64_t va, XeMem *bo, uint32_t boPage, uint32_t pages);
-    bool vmUnbind(XeVM *vm, uint64_t va, uint32_t pages);
+    bool vmUnbind(XeVM *vm, uint64_t va, uint64_t pages);
     XeChan *chanNew(XeVM *vm, uint32_t engine);
     void chanFree(XeChan *ch);
     // run the batches at the given addresses of the channel's address space; when the last one is done, each sync object
@@ -544,10 +544,22 @@ bool AnathemaXe::vmBind(XeVM *vm, uint64_t va, XeMem *bo, uint32_t boPage, uint3
     return true;
 }
 
-bool AnathemaXe::vmUnbind(XeVM *vm, uint64_t va, uint32_t pages) {
+bool AnathemaXe::vmUnbind(XeVM *vm, uint64_t va, uint64_t pages) {
     if (!vm) return false;
-    for (uint32_t i = 0; i < pages; i++)
-        if (!vmMap(vm, va + (uint64_t)i * 4096, nullptr, 0)) return false;
+    // Mesa takes away its whole 8 GiB null heap at once, almost all of it never mapped: a part without a table is one step
+    const uint64_t end = va + pages * 4096;
+    while (va < end) {
+        uint32_t t;
+        uint64_t *l2 = vmTable(vm, vm->root, (va >> 39) & 511, 2, false, &t);
+        uint64_t *l1 = l2 ? vmTable(vm, l2, (va >> 30) & 511, 1, false, &t) : nullptr;
+        uint64_t *l0 = l1 ? vmTable(vm, l1, (va >> 21) & 511, 0, false, &t) : nullptr;
+        const uint64_t span = 1ull << (!l2 ? 39 : !l1 ? 30 : 21);
+        uint64_t next = (va | (span - 1)) + 1;
+        if (next > end) next = end;
+        if (!l0) { va = next; continue; }
+        for (; va < next; va += 4096)
+            if (!vmMap(vm, va, nullptr, 0)) return false;
+    }
     return true;
 }
 

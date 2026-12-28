@@ -352,7 +352,6 @@ IOReturn AnathemaXeUserClient::vmBind(IOExternalMethodArguments *a) {
             const uint64_t size = (uint64_t)bos[o.handle - 1].mem->pages * 4096;
             if ((o.bo_offset & 4095) || o.range > size || o.bo_offset > size - o.range) { r = kIOReturnBadArgument; break; }
         } else if (o.op == AGPU_VM_BIND_OP_UNMAP) {
-            if (o.range / 4096 > xe::kMaxClientPages) { r = kIOReturnBadArgument; break; }     // more than one client can have mapped
             if (o.flags & AGPU_VM_BIND_SPARSE) { r = kIOReturnUnsupported; break; }
         } else { r = kIOReturnBadArgument; break; }
     }
@@ -360,7 +359,7 @@ IOReturn AnathemaXeUserClient::vmBind(IOExternalMethodArguments *a) {
         struct agpu_vm_bind_op &o = ops[i];
         bool ok = o.op == AGPU_VM_BIND_OP_MAP
             ? dev->vmBind(vm, o.addr, bos[o.handle - 1].mem, (uint32_t)(o.bo_offset / 4096), (uint32_t)(o.range / 4096))
-            : dev->vmUnbind(vm, o.addr, (uint32_t)(o.range / 4096));
+            : dev->vmUnbind(vm, o.addr, o.range / 4096);
         if (!ok) r = kIOReturnNoMemory;
     }
     sweep();                                        // closed buffers may have lost their last mapping

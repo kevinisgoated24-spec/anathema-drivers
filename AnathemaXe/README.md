@@ -3,7 +3,8 @@
 **Experimental.** Nothing happens without the boot argument `anametal`, and it matches one chip only: `8086:a7ad`
 (Raptor Lake, Intel Core 3 100U). An earlier version of this code ran on one laptop with that chip, an HP 14 inch: the
 macOS 27.3 desktop drawn by the GPU, through AnathemaMetal and Mesa's ANV. The version here is that code moved to the
-current AnathemaAccel and AnathemaFB, with stricter checks in the user client. It builds; **it has not been booted yet**.
+current AnathemaAccel and AnathemaFB, with stricter checks in the user client. **This version ran there too** (December 28, 2026,
+a first short run of a few minutes): the desktop and Discord on the GPU at the same time, no hang.
 
 Two later fixes come from the laptop's own build, where they ran: programs take turns on an engine (before, a second
 program's job could push the first one's off the engine, and that never ended), and the window server need not wait for the
