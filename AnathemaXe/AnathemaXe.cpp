@@ -1,6 +1,6 @@
 // AnathemaXe: the kernel half of a GPU driver for Intel Xe-LP (Gen12) integrated graphics, behind the AnathemaGPU interface
 // (NVClean/src/uapi/AnathemaGPU.h, NVClean/docs/GPU-INTERFACE.md). EXPERIMENTAL: it starts only with the boot argument
-// anametal (not 0) and matches one chip, 8086:a7ad, the only one it has run on. README.md says what works and what does not.
+// anametal (not 0) and matches the chips of shared/xe_chips.h only (most of them never tried). README.md says what works and what does not.
 //
 // This file is the in-kernel core: the device registers, the GPU's global address space (GGTT), private per-client address
 // spaces (PPGTT, four-level page tables), buffer objects, hardware contexts ("channels") on the copy and the render engine,

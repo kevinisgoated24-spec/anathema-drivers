@@ -27,7 +27,7 @@
 			<key>IOClass</key>
 			<string>AnathemaXe</string>
 			<key>IOPCIPrimaryMatch</key>
-			<string>0xa7ad8086</string>
+			<string>0xa7ad8086 0xa7a88086 0xa7208086 0xa7218086 0xa7a08086 0xa7a18086 0xa7a98086 0xa7aa8086 0xa7ab8086 0xa7ac8086</string>
 			<key>IOMatchCategory</key>
 			<string>AnathemaXe</string>
 			<key>IOProbeScore</key>

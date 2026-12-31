@@ -66,7 +66,7 @@
 			<key>IOMatchCategory</key>
 			<string>AppleGraphicsDeviceControl</string>
 			<key>IOPCIMatch</key>
-			<string>0xa7ad8086&amp;0xffffffff</string>
+			<string>0xa7ad8086&amp;0xffffffff 0xa7a88086&amp;0xffffffff 0xa7208086&amp;0xffffffff 0xa7218086&amp;0xffffffff 0xa7a08086&amp;0xffffffff 0xa7a18086&amp;0xffffffff 0xa7a98086&amp;0xffffffff 0xa7aa8086&amp;0xffffffff 0xa7ab8086&amp;0xffffffff 0xa7ac8086&amp;0xffffffff</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>
 			<key>IOProviderClass</key>
@@ -88,7 +88,7 @@
 			<key>IOMatchCategory</key>
 			<string>IOAccelerator</string>
 			<key>IOPCIMatch</key>
-			<string>0xa7ad8086&amp;0xffffffff</string>
+			<string>0xa7ad8086&amp;0xffffffff 0xa7a88086&amp;0xffffffff 0xa7208086&amp;0xffffffff 0xa7218086&amp;0xffffffff 0xa7a08086&amp;0xffffffff 0xa7a18086&amp;0xffffffff 0xa7a98086&amp;0xffffffff 0xa7aa8086&amp;0xffffffff 0xa7ab8086&amp;0xffffffff 0xa7ac8086&amp;0xffffffff</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>
 			<key>IOProviderClass</key>

@@ -21,6 +21,7 @@
 #include "metal_policy.h"
 #include "AnaScanout.h"
 #include "../shared/screen_rights.h"
+#include "../shared/xe_chips.h"
 
 #define FAMILY_VT(sym, mangled) extern "C" const void *const sym[] asm(mangled);
 FAMILY_VT(vt_IOGraphicsAccelerator2, "__ZTV22IOGraphicsAccelerator2")
@@ -330,8 +331,8 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		IOLog("anathema-ga: NVIDIA %08x is not an AnathemaNouveau card: no accelerator from us\n", pciID);
 		return false;
 	}
-	// Intel Xe-LP (AnathemaXe drives the GPU), experimental: only with anametal, the one chip it has run on
-	const bool intelXe = pciID == 0xa7ad8086;
+	// Intel Xe-LP (AnathemaXe drives the GPU), experimental: only with anametal, the chips of shared/xe_chips.h
+	const bool intelXe = xeChip((uint16_t)pciID, (uint16_t)(pciID >> 16));
 	const bool path = virtio || nouveau || intelXe;
 	uint32_t anametal = 0, anaiop = 0, anvgpu3d = 0;
 	const bool hasMetal = PE_parse_boot_argn("anametal", &anametal, sizeof anametal);
